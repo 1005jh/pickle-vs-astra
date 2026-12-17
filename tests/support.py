@@ -11,9 +11,15 @@ import importlib
 import os
 import threading
 import unittest
-from typing import Callable, Iterable, List, Sequence, Tuple
+from collections import deque
+from typing import Callable, Iterable, List, Sequence
 
-from seatlock import DEFAULT_OFFER_TTL_MS, ManualClock
+from seatlock import (
+    HoldStatus,
+    ManualClock,
+    SeatsUnavailable,
+    TicketStatus,
+)
 
 IMPL_MODULE = os.environ.get("SEATLOCK_IMPL") or "solutions.pickle.engine"
 
@@ -107,3 +113,125 @@ def run_concurrently(functions: Sequence[Callable[[], None]], timeout: float = 3
 def unexpected(errors: Iterable[BaseException], allowed=()) -> List[BaseException]:
     """Errors that are not instances of one of the ``allowed`` exception types."""
     return [exc for exc in errors if not isinstance(exc, tuple(allowed))]
+
+
+class BoundaryClock:
+    """A legal monotonic clock that sits on a deadline boundary (R15).
+
+    It never goes backwards, but it advances 1 ms on **every** observation. A caller
+    that reads it once gets one instant; a caller that reads it twice gets two and
+    produces timestamps that no single-instant execution could produce. R15 says a
+    public call must linearize at one instant, so this clock turns a hidden second
+    read into an observable wrong deadline instead of a rare race.
+
+    ``set()``/``advance()`` move the clock without counting as an observation.
+    """
+
+    def __init__(self, start_ms: int = 0, step_ms: int = 1) -> None:
+        self._t = int(start_ms)
+        self._step = int(step_ms)
+        self.observations = 0
+
+    def now_ms(self) -> int:
+        value = self._t
+        self._t += self._step
+        self.observations += 1
+        return value
+
+    def set(self, ms: int) -> "BoundaryClock":
+        self._t = int(ms)
+        return self
+
+    def advance(self, ms: int) -> "BoundaryClock":
+        self._t += int(ms)
+        return self
+
+
+class ScriptedClock(ManualClock):
+    """A clock whose successive observations are scripted in advance.
+
+    Astra's P1 used exactly this shape: ``reads = [9, 9, 10]`` moves the clock to 9
+    for the first two observations and to 10 for the third, so an engine that reads
+    the clock twice inside one call sweeps at 9 and acts at 10. Every value is
+    monotonically non-decreasing, so this is a legal ``now_ms()`` clock.
+    """
+
+    def __init__(self, start_ms: int = 0) -> None:
+        super().__init__(start_ms)
+        self.reads = deque()
+        self.observations = 0
+
+    def now_ms(self) -> int:
+        if self.reads:
+            self.set(self.reads.popleft())
+        self.observations += 1
+        return super().now_ms()
+
+
+def derived_counts(engine, capacity: int, hold_ids, ticket_ids):
+    """Recompute the R7/R17 counts from public lookups only.
+
+    ``get_hold``/``get_ticket`` are the only source of truth a referee is allowed
+    to use, so a snapshot can be checked against the records it claims to describe
+    instead of against the identity ``free + held + sold == capacity`` (which a
+    permanently empty engine satisfies too). Callers must not move the clock
+    between these lookups and the snapshot they compare against.
+    """
+    held = 0
+    sold = 0
+    active_holds = 0
+    waiting = 0
+    offered = 0
+    for hold_id in hold_ids:
+        record = engine.get_hold(hold_id)
+        if record is None:
+            continue
+        if record.status is HoldStatus.ACTIVE:
+            held += len(record.seat_ids)
+            active_holds += 1
+        elif record.status is HoldStatus.CONFIRMED:
+            sold += len(record.seat_ids)
+    for ticket_id in ticket_ids:
+        record = engine.get_ticket(ticket_id)
+        if record is None:
+            continue
+        if record.status is TicketStatus.OFFERED:
+            held += len(record.seat_ids)
+            offered += 1
+        elif record.status is TicketStatus.ACCEPTED:
+            sold += len(record.seat_ids)
+        elif record.status is TicketStatus.WAITING:
+            waiting += 1
+    return {
+        "capacity": capacity,
+        "free": capacity - held - sold,
+        "held": held,
+        "sold": sold,
+        "active_holds": active_holds,
+        "waiting": waiting,
+        "offered": offered,
+    }
+
+
+def probe_free_seats(engine, seats, hold_ms: int = 1_000):
+    """Ask the engine which seats are really free, one seat at a time.
+
+    A seat the engine says is free must actually be holdable; a seat it says is
+    held or sold must refuse a hold. Probe holds are released again, so the engine
+    ends in the state it started in -- as long as no waitlist is present (a release
+    would trigger a promotion, which is the point of the R8/R9 tests, not this one).
+    """
+    free = 0
+    taken = 0
+    probes = []
+    for seat in seats:
+        try:
+            probes.append(engine.hold([seat], "probe", hold_ms))
+        except SeatsUnavailable:
+            taken += 1
+        else:
+            free += 1
+    for probe in probes:
+        engine.release(probe.hold_id)
+    return free, taken
+

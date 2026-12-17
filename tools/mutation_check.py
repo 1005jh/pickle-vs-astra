@@ -14,13 +14,19 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# (module, one-line description, must_be_caught)
+# (module, requirement it attacks, one-line description, must_be_caught)
 MUTANTS = [
-    ("tools.mutants.never_expire", "holds are only expired on explicit access (lazy sweep skipped)", True),
-    ("tools.mutants.partial_hold", "multi-seat hold takes seats one by one and leaks on conflict", True),
-    ("tools.mutants.no_idempotency", "idempotency key ignored entirely", True),
-    ("tools.mutants.unaccounted_offers", "snapshot counts only holds, not waitlist offers", True),
-    ("tools.mutants.no_lock", "no mutual exclusion at all (GIL-dependent)", True),
+    # -- Round 1 contract ------------------------------------------------------
+    ("tools.mutants.never_expire", "R3/R10", "holds are only expired on explicit access (lazy sweep skipped)", True),
+    ("tools.mutants.partial_hold", "R2", "multi-seat hold takes seats one by one and leaks on conflict", True),
+    ("tools.mutants.no_idempotency", "R6", "idempotency key ignored entirely", True),
+    ("tools.mutants.unaccounted_offers", "R7", "snapshot counts only holds, not waitlist offers", True),
+    ("tools.mutants.no_lock", "R14", "no mutual exclusion at all (GIL-dependent)", True),
+    # -- Round 2 contract ------------------------------------------------------
+    ("tools.mutants.multi_stamp", "R15", "one call settles at one clock reading and acts at another", True),
+    ("tools.mutants.priority_ignored", "R16", "priority accepted, validated, then queued FIFO anyway", True),
+    ("tools.mutants.sampled_snapshot", "R17", "snapshot counts a sample of records; the sum still balances", True),
+    ("tools.mutants.linear_settle", "R17", "correct engine, but every call scans all history", True),
 ]
 
 
@@ -39,10 +45,10 @@ def run(impl: str):
 
 
 def main() -> int:
-    print(f"{'mutant':<34} {'result':<28} verdict")
+    print(f"{'mutant':<22} {'req':<8} {'result':<20} verdict")
     print("-" * 96)
     problems = 0
-    for impl, description, must_fail in MUTANTS:
+    for impl, requirement, description, must_fail in MUTANTS:
         code, detail = run(impl)
         caught = code != 0
         if must_fail:
@@ -50,7 +56,7 @@ def main() -> int:
             problems += 0 if caught else 1
         else:
             verdict = "caught" if caught else "survived (racy, acceptable)"
-        print(f"{impl.split('.')[-1]:<34} {detail[:26]:<28} {verdict}")
+        print(f"{impl.split('.')[-1]:<22} {requirement:<8} {detail[:18]:<20} {verdict}")
         print(f"    {description}")
     print("-" * 96)
     if problems:

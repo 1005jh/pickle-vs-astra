@@ -7,6 +7,10 @@ imports its error types and value objects from this module, and exposes::
 
 The referee suite in ``tests/`` only touches the public surface defined here.
 A submission PR must not change the public surface of this module.
+
+Round 2 (SPEC.md v2) adds exactly one thing to the surface: ``Ticket.priority`` and
+the matching ``priority`` argument of ``wait()`` (R16). It defaults to 0, so every
+Round 1 call keeps its meaning; nothing else here changed.
 """
 
 from __future__ import annotations
@@ -118,6 +122,7 @@ class Ticket:
     customer_id: str
     status: TicketStatus
     expires_at: Optional[int]  # offer deadline; None if never offered
+    priority: int = 0  # Round 2 (R16): the priority the caller asked for
 
 
 @dataclass(frozen=True)
@@ -196,4 +201,11 @@ def _validate_customer(customer_id: object) -> str:
 def _validate_identifier(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise InvalidRequest(f"{name} must be a non-empty string")
+    return value
+
+
+def _validate_priority(value: object) -> int:
+    """Round 2 (R16): priority is any int (negative allowed), but never a bool."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise InvalidRequest("priority must be an int (bool is not accepted)")
     return value

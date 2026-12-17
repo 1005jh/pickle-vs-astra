@@ -1,8 +1,15 @@
-# SeatLock 명세 v1 (Round 1 고정 계약)
+# SeatLock 명세 v2 (Round 2 고정 계약)
 
 > 이 문서는 **규범(normative)** 이다. `tests/`의 심판 코드는 이 문서만 근거로 작성되었고,
 > 어떤 구현도 이 문서가 요구하지 않은 내부 구조를 강요받지 않는다.
 > 문서와 테스트가 어긋난다고 판단되면 그 자체가 이슈 감이다 — PR로 지적하라.
+
+**v2 변경 요약**
+
+* **R1–R14는 v1 그대로다.** 라운드 1 심판 테스트 93개는 한 줄도 바뀌지 않았고, 그대로 통과해야 한다.
+* **R15 (단일 시각 선형화)**, **R16 (우선순위 대기열)**, **R17 (비자명 스냅샷 + 규모 게이트)** 가 추가됐다.
+  셋 다 라운드 1 리뷰에서 나온 실제 결함/약점에서 출발했다 (근거는 각 항목에 적었다).
+* 계약 표면은 `wait()`의 `priority` 하나만 늘었다. 기본값이 `0`이라 라운드 1 호출은 의미가 바뀌지 않는다.
 
 ---
 
@@ -14,8 +21,10 @@
 * 다중 좌석 **홀드**와 TTL 만료 (홀드는 좌석을 잡아만 두고, 결제는 나중에)
 * 홀드 → 예약 **확정** (멱등)
 * 재시도·중복 요청을 견디는 **멱등키**
-* 좌석이 없을 때의 **FIFO 대기열**과 **기한 있는 오퍼(offer)**
+* 좌석이 없을 때의 **FIFO 대기열**과 **기한 있는 오퍼(offer)**, 그리고 **우선순위 대기열**(R16)
 * 위 모든 것을 관통하는 **불변식**: 좌석 하나는 정확히 한 상태에만 있고, 절대 초과 판매되지 않는다.
+* 그리고 라운드 2가 더하는 두 가지: **한 호출은 한 순간에만 선형화된다**(R15),
+  **이력이 쌓여도 느려지지 않는다**(R17).
 
 배포는 단일 프로세스, 다중 스레드다. 외부 저장소는 쓰지 않는다 (프로세스 메모리 + 주입된 시계).
 표준 라이브러리만 사용한다.
@@ -38,6 +47,12 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
   구현은 키워드 호출을 반드시 받아들이고, 나머지 인자도 키워드로 받을 수 있어야 한다.
 * 반환 객체는 아래 `hold / confirm / release / wait / accept / decline / get_hold / get_ticket / snapshot`
   메서드를 모두 제공해야 한다.
+
+`wait()`의 시그니처는 v2에서 하나 늘었다 (기본값이 있으므로 v1 호출은 그대로 유효하다):
+
+```python
+wait(seat_ids, customer_id, offer_ttl_ms=None, priority=0) -> Ticket
+```
 
 모든 시각 계산은 **오직** `clock.now_ms()`로 한다. 내부에서 `time.time()`·`sleep()`을 쓰지 않는다.
 
@@ -120,13 +135,15 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
 * **불변식(항상, 모든 호출에서)**: `free + held + sold == capacity`.
 * `held`는 `ACTIVE` 홀드가 잡은 좌석 **+** `OFFERED` 티켓이 잡은 좌석의 수다.
 * 호출 전에 만료 정리가 반영되어야 한다 (만료된 홀드의 좌석은 `held`에 남아 있으면 안 된다).
+* R17이 이 항목을 **비자명하게** 검증한다: 합이 맞는 것만으로는 부족하고, 각 필드가 실제 좌석/레코드와
+  일치해야 한다.
 
-### R8. `wait(seat_ids, customer_id, offer_ttl_ms=None) -> Ticket`
+### R8. `wait(seat_ids, customer_id, offer_ttl_ms=None, priority=0) -> Ticket`
 
 * 검증 규칙은 `hold()`과 동일 (좌석 존재·중복·비어있음, `customer_id`).
-  `offer_ttl_ms`가 주어지면 `> 0`인 `int`여야 하고, 아니면 `InvalidRequest`.
-* 대기열은 엔진 하나에 하나, **전역 FIFO**다. 티켓은 꼬리에 붙는다.
-* 반환 `Ticket`: `ticket_id`(유일), `seat_ids`(정렬), `customer_id`, `status`, `expires_at`.
+  `offer_ttl_ms`가 주어지면 `> 0`인 `int`여야 하고, 아니면 `InvalidRequest`. `priority`는 R16 규칙을 따른다.
+* 대기열은 엔진 하나에 하나다. 같은 우선순위끼리는 **전역 FIFO**이고, 순서는 R9/R16이 정한다.
+* 반환 `Ticket`: `ticket_id`(유일), `seat_ids`(정렬), `customer_id`, `status`, `expires_at`, `priority`.
 * `wait()`는 등록 직후 승격 판정(R9)을 수행한다. 그래서 좌석이 지금 비어 있으면 곧바로 `OFFERED`가 될 수 있다
   (그 경우 `expires_at = now + offer_ttl`).
 * `wait()` 자체는 좌석을 **판매하지 않는다**. 대기/오퍼 단계에서는 `sold`가 늘지 않는다.
@@ -138,7 +155,7 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
 
 판정 알고리즘(규범):
 
-1. 대기열을 **머리에서 꼬리 방향으로** 훑는다.
+1. 대기 후보를 **R16이 정한 순서**로 방문한다 (v1에서는 등록 순서 하나뿐이었다).
 2. `WAITING` 티켓의 요청 좌석이 **전부 `free`**이면 → `OFFERED`로 바꾸고 그 좌석들을 티켓 소유로 `held` 처리,
    `expires_at = now + (티켓별 offer_ttl_ms)`. 그리고 계속 다음 티켓을 본다.
 3. 요청을 **지금 다 만족할 수 없으면 건너뛴다.** 대기열에서 빼지 않고 제자리를 지킨다(기아 방지 아님, 순서 보존).
@@ -182,10 +199,10 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
 
 ### R13. 시계
 
-* 모든 시각은 `clock.now_ms()` 기반. 테스트는 `ManualClock`만 쓴다 (sleep 없음).
+* 모든 시각은 `clock.now_ms()` 기반. 테스트는 `ManualClock`(과 R15용 `BoundaryClock`)만 쓴다 (sleep 없음).
 * TTL 경계 판정은 R3을 따른다.
 
-### R14. 스레드 안전성 (이 라운드의 핵심)
+### R14. 스레드 안전성 (라운드 1의 핵심)
 
 * 하나의 엔진 인스턴스를 여러 스레드가 동시에 호출해도 안전해야 한다.
 * 지켜야 할 불변식 (동시 실행 중 관측 포함):
@@ -198,13 +215,83 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
   홀드/해제를 반복한다. GIL이 대신 막아주는 무잠금 구현은 여기서 초과 판매로 드러난다.
   올바르게 동기화된 구현은 이 조건에서도 그대로 통과한다 (느려질 뿐이다).
 
+### R15. 단일 시각 선형화 (한 호출 = 한 순간)
+
+**근거**: 라운드 1의 P1. `_settle()`이 시계를 스스로 읽고, 그 뒤 같은 호출이 `now = self._now()`를 다시 읽었다.
+라운드 1 자가 리뷰와 Astra의 독립 리뷰가 **같은 결함을 P1으로** 지적했고, Astra의 재현 시나리오
+(마감이 같은 두 홀드 + 두 좌석을 원하는 오래된 티켓 + 한 좌석을 원하는 새 티켓, 호출 중 시계가 9→10으로
+움직임)는 그대로 심판에 들어와 있다: `tests/test_single_stamp.py::SimultaneousDeadlineFifoTest`.
+그래서 마감이 `T`인 홀드를 `T-1`에서 `confirm()`하면, 정리는 `T-1`에서 "아직 살아 있다"고 판단했는데
+확정 분기는 `T`를 읽어 `HoldExpired`를 던졌다. 두 판단이 서로 다른 순간에 근거한 것이다.
+게다가 새 홀드의 `expires_at`이 호출자의 의도보다 1ms 뒤로 밀렸다.
+
+* 모든 공개 메서드(`hold/confirm/release/wait/accept/decline/get_hold/get_ticket/snapshot`)는
+  **호출마다 `clock.now_ms()`를 최대 한 번** 관측한다. (관측하지 않는 것은 허용된다.)
+* 한 호출이 관측한 시각 `t`는 그 호출이 만드는 **모든** 시각 값의 유일한 근거다:
+  * 기록하는 마감 시각은 `t + ttl`, 확정 시각은 `t`.
+  * 만료 판정도 `t` 하나만 근거로 한다. 한 호출 안에서 어떤 레코드는 `t`로 만료시키고 다른 레코드는
+    `t'`로 살려 두는 식으로 판정이 갈리면 안 된다.
+* 따라서 **관측마다 1ms씩 증가하는 시계**(단조 증가 시계의 합법적 한 종류)에서도, 한 호출의 결과는
+  "그 호출이 처음 관측한 시각에 시계가 멈춘 상태"와 구별되지 않아야 한다.
+* 회귀(경계): 마감 `T`인 홀드를 `T-1`에서 `confirm()`하면 **성공해야 한다**. 오퍼 `accept()`도 같다.
+  마감 `T`인 홀드/오퍼는 `T`에서 **이미** 만료다(R3).
+* 동시 마감: 마감이 같은 여러 레코드는 한 호출에서 **함께** 만료되거나 **함께** 살아 있어야 한다.
+  같은 사건에서 일부만 정리되는 상태는 관측될 수 없다.
+
+### R16. 우선순위 대기열 (동순위 엄격 FIFO)
+
+**근거**: 라운드 1 리뷰의 자체 지적 — 대기열이 `deque` 하나라 "이 요청이 더 급하다"를 표현할 방법이 없었고,
+R9의 건너뛰기 규칙은 큰 좌석 묶음을 기다리는 티켓을 무한정 뒤로 밀었다.
+
+* `wait(..., priority=0)`:
+  * `priority`는 `bool`이 아닌 `int`여야 한다. 위반 시 `InvalidRequest`. **음수도 허용**한다(작을수록 뒤).
+  * 기본값 `0`이므로 라운드 1 호출은 그대로 동작해야 한다 (`wait(seats, cust)`, `wait(seats, cust, 500)` 포함).
+  * `Ticket.priority`는 요청한 값을 그대로 담는다.
+  * 잘못된 `priority`로 거부된 `wait()`는 티켓을 만들지 않는다.
+* **승격 순서(규범)**: 대기 후보를 `(-priority, 등록 순번)` 오름차순으로 방문한다.
+  높은 우선순위가 먼저, 같은 우선순위끼리는 등록 순서(FIFO)가 **엄격히** 유지된다.
+* R9의 규칙은 그대로다 — 만족시킬 수 없는 티켓은 건너뛰되 제자리를 지키고, 한 사건에서 여러 티켓이
+  오퍼를 받을 수 있다. R16은 **방문 순서만** 일반화한다. 따라서 **우선순위가 높아도 좌석이 모자라면
+  낮은 우선순위 티켓이 먼저 나갈 수 있다.**
+* 우선순위는 등록 시점이 아니라 **승격 시점**의 순서다. 나중에 등록한 높은 우선순위 티켓이 앞선
+  낮은 우선순위 티켓을 앞지른다.
+* `hold/confirm/release/accept/decline`의 계약은 우선순위와 무관하게 그대로다. 오퍼를 받은 티켓은
+  우선순위와 상관없이 같은 규칙으로 수락/거절한다. 우선순위는 대기열 순서에만 영향을 준다.
+
+### R17. 비자명 스냅샷 + 규모/성능 게이트
+
+**근거**: 라운드 1 심판은 `free + held + sold == capacity`만 확인했다. Astra의 독립 리뷰 P2도
+같은 지점(조회 하나가 O(H+T+W+K))을 지적했다. 이 항등식은 아무것도 하지 않는
+엔진(`free=capacity, held=0, sold=0`)도 영원히 만족한다. 그리고 라운드 1 구현은 모든 호출에서
+홀드 전체·티켓 전체(스냅샷은 좌석 전체까지)를 훑었다 — 정확하지만 이력이 쌓일수록 느려진다.
+
+* **비자명 스냅샷**: `snapshot()`의 각 필드는 실제 좌석/레코드 상태와 일치해야 한다.
+  * `held` = `ACTIVE` 홀드가 잡은 좌석 수 **+** `OFFERED` 티켓이 잡은 좌석 수
+  * `sold` = `CONFIRMED` 홀드가 잡은 좌석 수 **+** `ACCEPTED` 티켓이 잡은 좌석 수
+  * `free` = `capacity - held - sold`
+  * `active_holds` / `waiting` / `offered` = 해당 상태 **레코드 개수** (좌석 수가 아니다)
+  * 좌석 단위 일치: 스냅샷이 `free`라고 한 좌석은 실제로 `hold()`로 잡을 수 있어야 하고,
+    `held`/`sold`라고 한 좌석은 `SeatsUnavailable`이어야 한다. 심판은 좌석별로 `hold()`를 시도해 확인한다.
+* **규모**: 좌석 수 `C`, 이력(해제·확정·만료된 홀드 레코드) `H`, 대기 티켓 `W`가 커져도
+  **호출 하나의 비용이 `H`나 `W`에 비례해 매번 커져서는 안 된다.** 구현 수단(힙·인덱스·카운터 등)은 자유다.
+* **게이트(심판이 실행하는 것, `tests/test_scale.py`)**:
+  * 규모: `C=5,000`, `H=5,000`, `W=4,000` (그중 2,000은 한 좌석에 몰림)
+  * 같은 연산 묶음(`hold`+`release`+`snapshot`+`get_hold`)을 **작은 엔진**(좌석 500, 이력·대기열 없음)과
+    **위 큰 엔진**에서 각각 재고, 큰 쪽이 작은 쪽보다 **8배** 넘게 느리면 실패.
+  * 이력 5,000건 뒤의 읽기 경로(`snapshot`, `get_hold`)도 같은 방식으로 8배 이내.
+  * 한 좌석에 2,000명이 몰린 상태의 승격 500회도, 작은 엔진의 같은 횟수 연산 대비 **20배** 이내.
+  * 절대 상한(백스톱): 위 타이밍 구간 합계 5초 이내.
+    (참조 구현 실측 ≈ 0.005초, 라운드 1 구현 실측 ≈ 10.6초 — `python3 tools/bench.py`)
+* 게이트는 **비율**로 판정한다. 심판의 기계 속도가 결과를 바꾸지 않아야 하기 때문이다.
+  절대 상한은 병적으로 느린 구현을 잡기 위한 보조 장치다.
+
 ---
 
 ## 3. 오류 계약 요약
 
 | 상황 | 예외 |
 |---|---|
-| 잘못된 입력(좌석·ttl·customer·key·확정 홀드 release) | `InvalidRequest` |
+| 잘못된 입력(좌석·ttl·customer·key·priority·확정 홀드 release) | `InvalidRequest` |
 | 요청 좌석 중 하나라도 사용 불가 | `SeatsUnavailable` |
 | 없는 홀드 id | `HoldNotFound` |
 | 없는 티켓 id | `TicketNotFound` |
@@ -221,17 +308,35 @@ create_engine(seat_ids, *, clock=None, offer_ttl_ms=DEFAULT_OFFER_TTL_MS) -> Eng
 * 예약 취소/환불, 좌석 재판매
 * 다중 프로세스·다중 노드 분산 합의 (단일 프로세스 스레드 안전성만 본다)
 * 영속화, 재시작 복구
-* 공정성 보장(장기 대기 우선권), 우선순위 대기열, 대기열 취소 알림(콜백)
-* 성능 최적화 — 단, 명백한 O(n²) 폭탄으로 테스트 타임아웃을 넘기면 감점이다.
+* **에이징(장기 대기 자동 승격)** — R16은 명시적 우선순위 정렬일 뿐, 오래 기다린 티켓을 자동으로 올려주지 않는다
+* 대기열 취소 알림(콜백), 오퍼 푸시
+* 좌석 인접성(붙은 좌석만), 홀드 연장
+* 메모리 회수 정책(끝난 레코드를 언제 지울지). 단, R17의 시간 게이트는 지켜야 한다
 
 ---
 
 ## 5. 검증 방법 (심판 코드)
 
 ```bash
-./run_tests.sh                          # 기본: solutions.pickle
-./run_tests.sh solutions.astra.engine    # 내 구현으로 심판 코드 돌리기
+./run_tests.sh                            # 기본: solutions.pickle
+./run_tests.sh solutions.astra.engine     # 내 구현으로 심판 코드 돌리기
+python3 tools/mutation_check.py           # 심판이 결함을 실제로 잡는지 (변이 10종)
+python3 tools/bench.py                    # 라운드 1 vs 라운드 2 실측
 ```
 
 `SEATLOCK_IMPL` 환경변수로 구현 모듈을 고른다. 심판 코드는 구현 모듈의
 `create_engine`만 import 하고, 그 외 내부 이름은 절대 참조하지 않는다.
+
+| 파일 | 요구사항 |
+|---|---|
+| `tests/test_validation.py` | R1·R2·R6·R8 입력 검증 |
+| `tests/test_hold_confirm_release.py` | R2·R4·R5·R7·R12 |
+| `tests/test_expiry.py` | R3·R6·R10 |
+| `tests/test_idempotency.py` | R6 |
+| `tests/test_snapshot.py` | R7 |
+| `tests/test_waitlist.py` | R8·R9·R10·R11 |
+| `tests/test_concurrency.py` | R14 |
+| `tests/test_single_stamp.py` | **R15** (BoundaryClock · 동시 마감 · P1 회귀) |
+| `tests/test_priority.py` | **R16** |
+| `tests/test_snapshot_truth.py` | **R17** 스냅샷 진위 |
+| `tests/test_scale.py` | **R17** 규모/성능 게이트 |
